@@ -40,27 +40,60 @@ interface GhostPost {
   url?: string;
 }
 
-async function ghostFetch(env: Env, resource: string, params: Record<string, string> = {}) {
+/** Runs `work` for at most `ms`. At the deadline the signal aborts its requests,
+    bodies included, and the caller gets an error it can act on. */
+async function withDeadline<T>(what: string, ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${what} did not answer within ${ms / 1000} seconds. Try again later.`));
+      controller.abort();
+    }, ms);
+  });
+  try {
+    return await Promise.race([expired, work(controller.signal)]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* One deadline for everything a tool call asks of Ghost: pages, retries and the
+   waits between them (7.5 s before the third attempt). */
+const GHOST_DEADLINE_MS = 20_000;
+const ghostDeadline = <T>(work: (signal: AbortSignal) => Promise<T>) =>
+  withDeadline("Ghost API", GHOST_DEADLINE_MS, work);
+
+class GhostError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(`Ghost API ${status}`);
+    this.status = status;
+  }
+}
+
+const ghostFetch = (env: Env, resource: string, params: Record<string, string> = {}) =>
+  ghostDeadline((signal) => ghostRequest(env, resource, params, signal));
+
+async function ghostRequest(env: Env, resource: string, params: Record<string, string>, signal: AbortSignal) {
   const qs = new URLSearchParams({ key: env.GHOST_CONTENT_KEY, ...params });
   const url = `${env.GHOST_URL.replace(/\/$/, "")}/ghost/api/content/${resource}/?${qs}`;
   let lastErr: unknown;
   for (let i = 0; i < 3; i++) {
     let res: Response | undefined;
     try {
-      res = await fetch(url, { headers: { "Accept-Version": "v6.0" } });
+      res = await fetch(url, { headers: { "Accept-Version": "v6.0" }, signal });
     } catch (e) {
+      if (signal.aborted) throw e;
       lastErr = e;
     }
     // Outside the try, so that the throw below leaves the loop instead of being
     // caught as one more failed attempt.
     if (res) {
       if (res.ok) return res.json();
-      // An absent resource is an answer, not a fault: return an empty body so
-      // the caller says "no such post" instead of waiting through three retries.
-      if (res.status === 404) return {};
-      lastErr = new Error(`Ghost API ${res.status}`);
-      // Any other client error will not change on a retry. Only a 429 or a
-      // server error is worth the wait below.
+      lastErr = new GhostError(res.status);
+      // A client error will not change on a retry. Only a 429 or a server error
+      // is worth the wait below.
       if (res.status < 500 && res.status !== 429) throw lastErr;
     }
     await new Promise((r) => setTimeout(r, 2500 * (i + 1)));
@@ -68,29 +101,64 @@ async function ghostFetch(env: Env, resource: string, params: Record<string, str
   throw lastErr;
 }
 
+/* Ghost 6 returns at most 100 elements a page, also for `limit=all`, so lists are
+   read page by page, up to a bound that the answer states when it is reached. */
+const GHOST_PAGE_SIZE = 100;
+const GHOST_MAX_PAGES = 10;
+
+interface GhostList<T> { items: T[]; total: number; truncated: boolean }
+
+const ghostFetchAll = <T>(env: Env, resource: string, params: Record<string, string>): Promise<GhostList<T>> =>
+  ghostDeadline(async (signal) => {
+    const items: T[] = [];
+    for (let page = 1; ; page++) {
+      const data: any = await ghostRequest(
+        env, resource, { ...params, limit: String(GHOST_PAGE_SIZE), page: String(page) }, signal,
+      );
+      items.push(...data[resource]);
+      const pagination = data.meta?.pagination;
+      const more = Boolean(pagination?.next);
+      if (!more || page === GHOST_MAX_PAGES)
+        return { items, total: pagination?.total ?? items.length, truncated: more };
+    }
+  });
+
+/** What to add to an answer built on an incomplete list; empty if it is complete. */
+const truncationNote = (list: GhostList<unknown>, what: string) =>
+  list.truncated ? `\n\n(Incomplete: only the first ${list.items.length} of ${list.total} ${what}.)` : "";
+
 /* Every post with its plain text, for search_posts. Cached per isolate for a few
    minutes: each search used to download the whole blog from Ghost again, so a
-   burst of searches was a burst of full exports against the blog's origin. */
+   burst of searches was a burst of full exports against the blog's origin.
+   Only a complete download enters the cache, never a pending one: sessions share
+   the isolate, and a stalled download must hold nobody but its own caller. The
+   price is that searches arriving before the first one ends download it too. */
 const ALL_POSTS_TTL_MS = 5 * 60 * 1000;
-let allPosts: { at: number; promise: Promise<GhostPost[]> } | null = null;
+let allPosts: { at: number; list: GhostList<GhostPost> } | null = null;
 
-function allPostsWithText(env: Env): Promise<GhostPost[]> {
-  if (allPosts && Date.now() - allPosts.at < ALL_POSTS_TTL_MS) return allPosts.promise;
-  const promise = ghostFetch(env, "posts", {
-    limit: "all",
-    formats: "plaintext",
-    include: "tags,authors",
-  }).then((data: any) => (data.posts ?? []) as GhostPost[]);
-  const entry = { at: Date.now(), promise };
-  allPosts = entry;
-  promise.catch(() => { if (allPosts === entry) allPosts = null; }); // allow retry
-  return promise;
+async function allPostsWithText(env: Env): Promise<GhostList<GhostPost>> {
+  if (allPosts && Date.now() - allPosts.at < ALL_POSTS_TTL_MS) return allPosts.list;
+  const list = await ghostFetchAll<GhostPost>(env, "posts", { formats: "plaintext", include: "tags,authors" });
+  allPosts = { at: Date.now(), list };
+  return list;
+}
+
+/** Matches `text` as whole words, ignoring case. `\b` only knows ASCII letters and
+    would split "perché", so a word is made of Unicode letters, marks and digits.
+    An edge that is punctuation ("C++", ".NET") needs no boundary. Both `text` and
+    what it is matched against must be NFC. */
+function wholeWords(text: string): RegExp {
+  const word = "[\\p{L}\\p{M}\\p{N}]";
+  const before = new RegExp(`^${word}`, "u").test(text) ? `(?<!${word})` : "";
+  const after = new RegExp(`${word}$`, "u").test(text) ? `(?!${word})` : "";
+  return new RegExp(before + text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&") + after, "giu");
 }
 
 /* ---------- ISC-HPC 2026 transcript corpus (Radixia Labs) ----------
    Static corpus published by the website at /labs/isc-2026/: 147 auto-caption
-   session transcripts, chunked with a one-cue overlap. Fetched once per
-   isolate and cached in memory (~1.9 MB JSON). Search UI for humans:
+   session transcripts, chunked with a one-cue overlap. Cached in memory per
+   isolate (~1.9 MB JSON) once downloaded; like the posts above, a pending or
+   failed download is never cached. Search UI for humans:
    https://www.radixia.ai/labs/isc-2026-search */
 const ISC_BASE = "https://www.radixia.ai/labs/isc-2026";
 const ISC_TOOL_URL = "https://www.radixia.ai/labs/isc-2026-search";
@@ -102,29 +170,21 @@ interface IscAgendaBlock {
   speakers: { n: string; o: string }[]; talks: { si: number; title: string; time: string }[]; single: boolean;
 }
 
-let iscDataPromise: Promise<{ sessions: IscSession[]; chunks: IscChunk[] }> | null = null;
-let iscAgendaPromise: Promise<IscAgendaBlock[]> | null = null;
+const ISC_DEADLINE_MS = 15_000;
+let iscDataCache: { sessions: IscSession[]; chunks: IscChunk[] } | null = null;
+let iscAgendaCache: IscAgendaBlock[] | null = null;
 
-function iscData(base = ISC_BASE) {
-  if (!iscDataPromise) {
-    iscDataPromise = fetch(`${base}/data.json`).then((r) => {
-      if (!r.ok) throw new Error(`ISC corpus fetch failed (${r.status})`);
-      return r.json();
-    });
-    iscDataPromise.catch(() => { iscDataPromise = null; }); // allow retry
-  }
-  return iscDataPromise;
-}
-function iscAgenda(base = ISC_BASE) {
-  if (!iscAgendaPromise) {
-    iscAgendaPromise = fetch(`${base}/agenda.json`).then((r) => {
-      if (!r.ok) throw new Error(`ISC agenda fetch failed (${r.status})`);
-      return r.json();
-    });
-    iscAgendaPromise.catch(() => { iscAgendaPromise = null; });
-  }
-  return iscAgendaPromise;
-}
+const iscFetch = <T>(url: string, what: string): Promise<T> =>
+  withDeadline(`${what} download`, ISC_DEADLINE_MS, async (signal) => {
+    const r = await fetch(url, { signal });
+    if (!r.ok) throw new Error(`${what} fetch failed (${r.status})`);
+    return r.json();
+  });
+
+const iscData = async (base = ISC_BASE) =>
+  (iscDataCache ??= await iscFetch<{ sessions: IscSession[]; chunks: IscChunk[] }>(`${base}/data.json`, "ISC corpus"));
+const iscAgenda = async (base = ISC_BASE) =>
+  (iscAgendaCache ??= await iscFetch<IscAgendaBlock[]>(`${base}/agenda.json`, "ISC agenda"));
 
 const iscSessionLine = (s: IscSession) =>
   [s.title, [s.day, s.time, s.hall].filter(Boolean).join(" · ") || "paper recording"].join(" — ");
@@ -379,29 +439,33 @@ export class RadixiaBlogMCP extends McpAgent<Env> {
         limit: z.number().min(1).max(20).default(5).describe("Max results"),
       },
       async ({ query, limit }) => {
-        const q = query.toLowerCase();
-        const terms = q.split(/\s+/).filter(Boolean);
+        const terms = query.normalize("NFC").split(/\s+/).filter(Boolean);
         if (terms.length > MAX_SEARCH_TERMS) return tooManyTerms();
+        if (!terms.length) return { content: [{ type: "text", text: `No posts matching "${query}".` }] };
         const posts = await allPostsWithText(this.env);
-        const scored = posts
+        const note = truncationNote(posts, "posts were searched");
+        const words = terms.map(wholeWords);
+        const phrase = wholeWords(terms.join(" "));
+        const scored = posts.items
           .map((p) => {
-            const hay = `${p.title} ${p.custom_excerpt || p.excerpt || ""} ${p.plaintext || ""}`.toLowerCase();
-            const score = terms.reduce((s, t) => s + (hay.split(t).length - 1), 0) + (p.title.toLowerCase().includes(q) ? 10 : 0);
+            const title = p.title.normalize("NFC");
+            const hay = `${title} ${p.custom_excerpt || p.excerpt || ""} ${p.plaintext || ""}`.normalize("NFC");
+            const score = words.reduce((s, w) => s + (hay.match(w)?.length ?? 0), 0) + (title.match(phrase) ? 10 : 0);
             return { p, score };
           })
           .filter((x) => x.score > 0)
           .sort((a, b) => b.score - a.score)
           .slice(0, limit);
         if (!scored.length)
-          return { content: [{ type: "text", text: `No posts matching "${query}".` }] };
+          return { content: [{ type: "text", text: `No posts matching "${query}".${note}` }] };
         const text = scored
           .map(({ p, score }) => {
-            const hay = (p.plaintext || "").toLowerCase();
-            const idx = hay.indexOf(terms[0]);
-            const snippet = idx >= 0 ? "…" + (p.plaintext || "").slice(Math.max(0, idx - 80), idx + 200).replace(/\s+/g, " ") + "…" : "";
+            const body = (p.plaintext || "").normalize("NFC");
+            const idx = body.search(words[0]);
+            const snippet = idx >= 0 ? "…" + body.slice(Math.max(0, idx - 80), idx + 200).replace(/\s+/g, " ") + "…" : "";
             return postCard(p) + (snippet ? `\n\nmatch: ${snippet}` : "") + `\n(relevance: ${score})`;
           })
-          .join("\n\n---\n\n");
+          .join("\n\n---\n\n") + note;
         return { content: [{ type: "text", text }] };
       },
     );
@@ -414,6 +478,10 @@ export class RadixiaBlogMCP extends McpAgent<Env> {
         const data: any = await ghostFetch(this.env, `posts/slug/${encodeURIComponent(slug)}`, {
           formats: "plaintext",
           include: "tags,authors",
+        }).catch((e) => {
+          // Only here is a 404 an answer, "no such post"; elsewhere it is a fault.
+          if (e instanceof GhostError && e.status === 404) return {};
+          throw e;
         });
         const p: GhostPost | undefined = data.posts?.[0];
         if (!p) return { content: [{ type: "text", text: `No post with slug "${slug}".` }] };
@@ -427,15 +495,12 @@ export class RadixiaBlogMCP extends McpAgent<Env> {
       "List the topic tags used on the Radixia blog, with post counts.",
       {},
       async () => {
-        const data: any = await ghostFetch(this.env, "tags", {
-          limit: "all",
-          include: "count.posts",
-        });
-        const text = data.tags
+        const tags = await ghostFetchAll<any>(this.env, "tags", { include: "count.posts" });
+        const text = tags.items
           .filter((t: any) => t.count?.posts > 0)
           .map((t: any) => `- ${t.name} (slug: ${t.slug}, ${t.count.posts} posts)`)
           .join("\n");
-        return { content: [{ type: "text", text: text || "No tags." }] };
+        return { content: [{ type: "text", text: (text || "No tags.") + truncationNote(tags, "tags were read") }] };
       },
     );
 

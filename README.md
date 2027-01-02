@@ -8,9 +8,9 @@ Public, read-only Model Context Protocol server for the Radixia blog. Runs on Cl
 ## Tools
 
 - list_posts — recent posts (limit, tag)
-- search_posts — full-text search (query, limit)
+- search_posts — full-text search by whole words, over the first 1000 posts (query, limit)
 - get_post — full post by slug
-- list_tags — tags with counts
+- list_tags — tags with counts, from the first 1000 tags
 - about_radixia — company profile
 - search_isc2026_transcripts — full-text search across 147 auto-caption session transcripts from ISC High Performance 2026 (query, limit)
 - get_isc2026_session — full transcript of one ISC 2026 session by title
