@@ -45,16 +45,46 @@ async function ghostFetch(env: Env, resource: string, params: Record<string, str
   const url = `${env.GHOST_URL.replace(/\/$/, "")}/ghost/api/content/${resource}/?${qs}`;
   let lastErr: unknown;
   for (let i = 0; i < 3; i++) {
+    let res: Response | undefined;
     try {
-      const res = await fetch(url, { headers: { "Accept-Version": "v6.0" } });
-      if (res.ok) return res.json();
-      lastErr = new Error(`Ghost API ${res.status}`);
+      res = await fetch(url, { headers: { "Accept-Version": "v6.0" } });
     } catch (e) {
       lastErr = e;
+    }
+    // Outside the try, so that the throw below leaves the loop instead of being
+    // caught as one more failed attempt.
+    if (res) {
+      if (res.ok) return res.json();
+      // An absent resource is an answer, not a fault: return an empty body so
+      // the caller says "no such post" instead of waiting through three retries.
+      if (res.status === 404) return {};
+      lastErr = new Error(`Ghost API ${res.status}`);
+      // Any other client error will not change on a retry. Only a 429 or a
+      // server error is worth the wait below.
+      if (res.status < 500 && res.status !== 429) throw lastErr;
     }
     await new Promise((r) => setTimeout(r, 2500 * (i + 1)));
   }
   throw lastErr;
+}
+
+/* Every post with its plain text, for search_posts. Cached per isolate for a few
+   minutes: each search used to download the whole blog from Ghost again, so a
+   burst of searches was a burst of full exports against the blog's origin. */
+const ALL_POSTS_TTL_MS = 5 * 60 * 1000;
+let allPosts: { at: number; promise: Promise<GhostPost[]> } | null = null;
+
+function allPostsWithText(env: Env): Promise<GhostPost[]> {
+  if (allPosts && Date.now() - allPosts.at < ALL_POSTS_TTL_MS) return allPosts.promise;
+  const promise = ghostFetch(env, "posts", {
+    limit: "all",
+    formats: "plaintext",
+    include: "tags,authors",
+  }).then((data: any) => (data.posts ?? []) as GhostPost[]);
+  const entry = { at: Date.now(), promise };
+  allPosts = entry;
+  promise.catch(() => { if (allPosts === entry) allPosts = null; }); // allow retry
+  return promise;
 }
 
 /* ---------- ISC-HPC 2026 transcript corpus (Radixia Labs) ----------
@@ -293,6 +323,27 @@ async function radixiaProfile(url = COMPANY_JSON_URL): Promise<string> {
   }
 }
 
+/* ---------- Input limits ----------
+   The tools are public and unauthenticated, so every free-form input is bounded.
+   Kept unexported: workerd expects the named exports of the main module to be
+   entrypoints. */
+const MAX_QUERY_LENGTH = 200;
+const MAX_TITLE_LENGTH = 200; // longest indexed session title: 100
+const MAX_SLUG_LENGTH = 191; // Ghost's own column limit
+const MAX_TAG_LENGTH = 60;
+const MAX_SEARCH_TERMS = 16; // each term scans the whole corpus
+
+/** A Ghost slug. Excludes the filter syntax (`,` `+` `:` leading `-`) and dot segments. */
+const slugSchema = (maxLength: number) => z
+  .string()
+  .max(maxLength)
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "must be a slug: lowercase letters, digits and single hyphens");
+
+const tooManyTerms = () => ({
+  isError: true,
+  content: [{ type: "text" as const, text: `Too many search terms: use at most ${MAX_SEARCH_TERMS}.` }],
+});
+
 export class RadixiaBlogMCP extends McpAgent<Env> {
   server = new McpServer({
     name: "Radixia Blog",
@@ -305,7 +356,7 @@ export class RadixiaBlogMCP extends McpAgent<Env> {
       "List the most recent posts on the Radixia blog (AI, serverless, open source, cloud). Returns title, slug, date, tags and excerpt for each.",
       {
         limit: z.number().min(1).max(50).default(15).describe("How many posts to return"),
-        tag: z.string().optional().describe("Filter by tag slug, e.g. 'ai', 'serverless', 'e-commerce'"),
+        tag: slugSchema(MAX_TAG_LENGTH).optional().describe("Filter by tag slug, e.g. 'ai', 'serverless', 'e-commerce'"),
       },
       async ({ limit, tag }) => {
         const params: Record<string, string> = {
@@ -324,18 +375,15 @@ export class RadixiaBlogMCP extends McpAgent<Env> {
       "search_posts",
       "Full-text search across all Radixia blog posts (title, excerpt and body). Use this to find what Radixia has written about a topic, e.g. 'MCP', 'Bedrock', 'event driven'.",
       {
-        query: z.string().min(2).describe("Search terms"),
+        query: z.string().min(2).max(MAX_QUERY_LENGTH).describe(`Search terms (at most ${MAX_SEARCH_TERMS})`),
         limit: z.number().min(1).max(20).default(5).describe("Max results"),
       },
       async ({ query, limit }) => {
-        const data: any = await ghostFetch(this.env, "posts", {
-          limit: "all",
-          formats: "plaintext",
-          include: "tags,authors",
-        });
         const q = query.toLowerCase();
         const terms = q.split(/\s+/).filter(Boolean);
-        const scored = (data.posts as GhostPost[])
+        if (terms.length > MAX_SEARCH_TERMS) return tooManyTerms();
+        const posts = await allPostsWithText(this.env);
+        const scored = posts
           .map((p) => {
             const hay = `${p.title} ${p.custom_excerpt || p.excerpt || ""} ${p.plaintext || ""}`.toLowerCase();
             const score = terms.reduce((s, t) => s + (hay.split(t).length - 1), 0) + (p.title.toLowerCase().includes(q) ? 10 : 0);
@@ -361,7 +409,7 @@ export class RadixiaBlogMCP extends McpAgent<Env> {
     this.server.tool(
       "get_post",
       "Read the full text of a Radixia blog post by its slug (get the slug from list_posts or search_posts).",
-      { slug: z.string().describe("Post slug, e.g. 'there-is-no-magic-in-ai'") },
+      { slug: slugSchema(MAX_SLUG_LENGTH).describe("Post slug, e.g. 'there-is-no-magic-in-ai'") },
       async ({ slug }) => {
         const data: any = await ghostFetch(this.env, `posts/slug/${encodeURIComponent(slug)}`, {
           formats: "plaintext",
@@ -395,14 +443,15 @@ export class RadixiaBlogMCP extends McpAgent<Env> {
       "search_conference_transcripts",
       "Full-text search across 147 auto-generated session transcripts from the technical conferences Radixia attends: keynotes, panels, vendor talks, research papers. Returns matching passages with session title, day/time/hall and recording timestamp. Quoted phrases must match exactly.",
       {
-        query: z.string().min(2).describe("Search terms; wrap exact phrases in double quotes"),
+        query: z.string().min(2).max(MAX_QUERY_LENGTH).describe(`Search terms (at most ${MAX_SEARCH_TERMS}, a phrase counts as one); wrap exact phrases in double quotes`),
         limit: z.number().min(1).max(25).default(8).describe("Max passages to return"),
       },
       async ({ query, limit }) => {
-        const { sessions, chunks } = await iscData(this.env.ISC_BASE);
         const phrases: string[] = [];
         const rest = query.replace(/"([^"]+)"?/g, (_m, p) => { if (p.trim()) phrases.push(p.trim().toLowerCase()); return " "; });
         const terms = rest.toLowerCase().split(/\s+/).filter(Boolean);
+        if (phrases.length + terms.length > MAX_SEARCH_TERMS) return tooManyTerms();
+        const { sessions, chunks } = await iscData(this.env.ISC_BASE);
         const scored = chunks
           .map((c) => {
             const hay = c.x.toLowerCase();
@@ -432,7 +481,7 @@ export class RadixiaBlogMCP extends McpAgent<Env> {
       "get_conference_session",
       "Read the full auto-generated transcript of one conference session by (part of) its title. Use search_conference_transcripts or get_conference_agenda first to find session titles.",
       {
-        title: z.string().min(3).describe("Session title or a distinctive part of it, e.g. 'Opening Keynote' or 'TOP500'"),
+        title: z.string().min(3).max(MAX_TITLE_LENGTH).describe("Session title or a distinctive part of it, e.g. 'Opening Keynote' or 'TOP500'"),
       },
       async ({ title }) => {
         const { sessions, chunks } = await iscData(this.env.ISC_BASE);
